@@ -170,6 +170,13 @@ VISION_NAME=${VISION_NAME:-dsgx10-vision}            # the container an older ve
 INSTALL_DEPS=${INSTALL_DEPS:-0}                      # 1: apt-get the build dependencies (needs sudo)
 NET_APPLY=${NET_APPLY:-0}                            # 1: --phase net adds the links' addresses (sudo); either way it writes netplan files
 REDEPLOY=${REDEPLOY:-0}                              # 1: fetch the recipe, rebuild, restart (see redeploy)
+# The API key the front-end requires. Both this recipe and the spark-max fork default to $WORK/api-key,
+# and $WORK differs between them, so each generated its own key and a client had to swap keys when the
+# serving model changed. Point both at one file to share it:
+#   API_KEY_FILE=$HOME/dsgb10/api-key ./deploy-switchless.sh --phase serve
+# The file is created if it is missing, so the first of the two to run writes it and the other reuses
+# it. The front-end reads it once at startup, so a change takes effect on the next serve.
+API_KEY_FILE=${API_KEY_FILE:-$WORK/api-key}
 
 STATE=$WORK/.state
 SRC=$REPO/$SRC_SUB
@@ -1183,7 +1190,7 @@ service_start() {  # the encoder's command, from vision_cmd
   local addrs eargs fargs
   { read -r addrs; read -r eargs; read -r fargs; } < <(serve_settings)
   (cd "$SRC" &&
-    DSGB10_KEY_FILE=$WORK/api-key DSGB10_ADDR="$addrs" DSGB10_PORT="$DSGB10_PORT" \
+    DSGB10_KEY_FILE=$API_KEY_FILE DSGB10_ADDR="$addrs" DSGB10_PORT="$DSGB10_PORT" \
       DSGB10_PROD="$DSGB10_PROD" \
       DSGB10_ENGINE_ARGS="$eargs" DSGB10_FRONT_ARGS="$fargs" \
       DSGB10_VISION_CMD="$1" DSGB10_VISION_PORT="$VISION_PORT" \
@@ -1323,8 +1330,10 @@ phase_serve() {
   ensure_ring_dirs
   need_bins "$SRC/engine/build/server/dsgb10_rank" "$SRC/frontend/target/release/dsfront"
   [ -f "$TOKENIZER" ] || keep_tokenizer
-  local key=$WORK/api-key
+  local key=$API_KEY_FILE
   if [ ! -s "$key" ]; then
+    # A shared key may live outside $WORK, so make its directory first.
+    mkdir -p "$(dirname "$key")"
     (umask 077; openssl rand -hex 24 > "$key")
     step "wrote the API key to $key"
   fi
@@ -1570,6 +1579,8 @@ instructions() {
   printf '  ./deploy-switchless.sh status     what it is doing, and the boxes\n'
   printf '  ./deploy-switchless.sh logs       the last lines of its logs\n'
   printf '  ./deploy-switchless.sh crash      why the engine last died: exit code, its last words, OOM\n'
+  printf '  ./deploy-switchless.sh key        the API key, as an Authorization header\n'
+  printf '  ./deploy-switchless.sh key set K  adopt K as the key (share one with the other recipe)\n'
   printf '  ./deploy-switchless.sh redeploy   a new version of the recipe: fetch, rebuild, restart\n'
   printf '  ./deploy-switchless.sh redeploy --fork   the newest branch with every fix (FORK_REF)\n'
   printf '  ./deploy-switchless.sh redeploy --fork --no-stream-args   ... without PR #7\n'
@@ -1602,6 +1613,8 @@ main() {
       -h | --help) usage 0; exit 0 ;;
       deploy | all) CMD=deploy; shift ;;
       start | stop | restart | status | logs | crash | redeploy) CMD=$1; shift ;;
+      # `key` takes its own arguments (set <value> | new): take the rest, so the loop does not see them.
+      key) CMD=key; shift; KEY_ARGS=("$@"); set -- ;;
       *) usage 2; exit 2 ;;
     esac
   done
@@ -1635,6 +1648,37 @@ main() {
       status) service_cmd status; exit $? ;;
       crash) crash; exit 0 ;;
       stop) service_stop; exit 0 ;;
+      key)
+        # The front-end authenticates every request against this file (service.sh --api-key-file).
+        # `key` prints it; `key set <value>` adopts one (say, the other recipe's), so both serve the
+        # same key; `key new` replaces it. A change takes effect on the next serve.
+        local k=$API_KEY_FILE
+        case ${KEY_ARGS[0]:-} in
+          set)
+            [ -n "${KEY_ARGS[1]:-}" ] || die "usage: ./deploy-switchless.sh key set <the key>"
+            mkdir -p "$(dirname "$k")"
+            (umask 077; printf '%s\n' "${KEY_ARGS[1]}" > "$k")
+            chmod 600 "$k"
+            step "the API key is now $k"
+            step "restart to apply it: ./deploy-switchless.sh --phase serve"
+            exit 0
+            ;;
+          new)
+            mkdir -p "$(dirname "$k")"
+            (umask 077; openssl rand -hex 24 > "$k")
+            chmod 600 "$k"
+            step "wrote a new API key to $k"
+            step "restart to apply it: ./deploy-switchless.sh --phase serve"
+            exit 0
+            ;;
+          "")
+            [ -s "$k" ] || die "no API key yet: $k (--phase serve writes one, or: key new)"
+            printf 'Authorization: Bearer %s\n' "$(cat "$k")"
+            exit 0
+            ;;
+          *) die "usage: ./deploy-switchless.sh key [set <the key> | new]" ;;
+        esac
+        ;;
       *) service_cmd "$CMD"; exit 0 ;;
     esac
   fi

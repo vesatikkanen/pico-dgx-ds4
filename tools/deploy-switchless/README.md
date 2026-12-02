@@ -399,6 +399,34 @@ tool-call loop fixes. `--fork --no-stream-args` deploys `BASE_REF`, the same wit
 `start` is idempotent: a service already serving with these settings is left alone, because a restart
 drops the requests in flight. One serving with *other* settings is restarted, so the settings here win.
 
+### One API key for both recipes
+
+This recipe and the spark-max fork each default to `$WORK/api-key`, and `$WORK` differs between them
+(`ds41deploy` here), so each generated its own key and a client had to swap keys when the serving model
+changed. Point both at one file instead:
+
+```bash
+# on rank 0, once: a key both recipes will use
+export API_KEY_FILE=$HOME/dsgb10/api-key
+./tools/deploy-switchless/deploy-switchless.sh key new
+
+# then start whichever recipe you want to serve, with the same setting
+API_KEY_FILE=$HOME/dsgb10/api-key ./tools/deploy-switchless/deploy-switchless.sh --phase serve
+```
+
+`API_KEY_FILE` is read from the environment, so put it in your shell profile (or in the `service.sh`
+invocation) to make it stick. The file is created if it is missing, so the first recipe to run writes it
+and the other reuses it.
+
+To adopt a key you already have rather than generate one:
+
+```bash
+./tools/deploy-switchless/deploy-switchless.sh key set 7d915c7f691efd1d4a59589f118c6b40057b27bde58dfdd8
+```
+
+The front-end reads the file once at startup, so a change takes effect on the next `--phase serve` (or
+`restart`). `key` prints the current one as an `Authorization` header.
+
 ### When a request fails while the engine restarts
 
 A request that fails with a 5xx while the ring is otherwise healthy is usually **the engine dying and
@@ -473,6 +501,7 @@ Every setting is an environment variable, and the ones with a flag have one.
 | `LOSSLESS` | 0 | `1` drops `DSGB10_OEA` (the lossy expert re-route) |
 | `TUNED` (`--tuned` / `--no-tuned`) | 1 | the recipe's served engine and front-end settings (see below) |
 | `DSGB10_PORT` | 8888 | the front-end's port (`DSGB10_PROD` follows it) |
+| `API_KEY_FILE` | `$WORK/api-key` | the file the front-end authenticates against. Set it to one path for both this recipe and the spark-max fork to share a key (see "One API key for both recipes") |
 | `DSGB10_ADDR` | loopback + this box's LAN address | the front-end's addresses |
 | `STREAM_TOOL_ARGS` | 1 | `--stream-tool-args`: a stream's tool calls in pieces |
 | `VISION` (`--vision` / `--no-vision`) | 1 | run the image encoder, with `service.sh` owning it |
