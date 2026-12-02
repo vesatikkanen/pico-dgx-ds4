@@ -433,6 +433,31 @@ impl SessionTable {
     pub fn len(&self) -> usize {
         self.sessions.len()
     }
+
+    /// The engine keeps fewer sessions than this table does, so a session it evicted is one this
+    /// table still believes in: the next turn plans a prefix reuse against state that is gone, the
+    /// engine starts cold, and the prompt is read again. That is the slowdown a long-running service
+    /// shows -- every revisit pays a full prefill. Drop the oldest idle sessions until at most `max`
+    /// remain, and return their ids so the engine can release them.
+    pub fn trim_to(&mut self, max: usize, keep: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        while self.sessions.len() > max {
+            let victim = self
+                .sessions
+                .iter()
+                .filter(|(&id, s)| id != keep && !s.busy && !s.pending && s.dependents == 0)
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(&id, _)| id);
+            match victim {
+                Some(id) => {
+                    self.sessions.remove(&id);
+                    out.push(id);
+                }
+                None => break,
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -569,5 +594,44 @@ mod tests {
         t.sessions.get_mut(&plan.session_id).unwrap().t_used = 1;
         assert_eq!(t.save(&path, 3600), Ok(0));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The engine keeps fewer sessions than this table does, so without a trim the table plans a
+    /// prefix reuse against state the engine has already evicted: the engine starts cold and the
+    /// prompt is read again. That is the slowdown a long-running service shows.
+    #[test]
+    fn trim_to_the_engines_session_count() {
+        let Ok(tok) = Tokenizer::from_file(TOKENIZER) else { return };
+        let mut t = SessionTable::new(256, 16 << 20);
+        // ten distinct conversations, each finished, so each is an idle session
+        let mut ids = Vec::new();
+        for i in 0..10 {
+            let p = format!("conversation {i}: tell me about topic {i}\n");
+            let (plan, _) = t.plan(&p, &tok, 1);
+            t.finish(plan.session_id, &p, &plan.ids, &[7, 1], &tok);
+            ids.push(plan.session_id);
+        }
+        assert_eq!(t.len(), 10);
+        // the engine can hold four: the six least recently used go, and are named so they can be released
+        let dropped = t.trim_to(4, 0);
+        assert_eq!(t.len(), 4);
+        assert_eq!(dropped.len(), 6);
+        assert!(dropped.contains(&ids[0]), "the least recently used session must be dropped first");
+        assert!(!dropped.contains(&ids[9]), "the newest session must stay");
+        // the session the current request is about to use is never dropped
+        let mut t = SessionTable::new(256, 16 << 20);
+        let mut ids = Vec::new();
+        for i in 0..6 {
+            let p = format!("conversation {i}: tell me about topic {i}\n");
+            let (plan, _) = t.plan(&p, &tok, 1);
+            t.finish(plan.session_id, &p, &plan.ids, &[7, 1], &tok);
+            ids.push(plan.session_id);
+        }
+        let dropped = t.trim_to(2, ids[0]);
+        assert!(!dropped.contains(&ids[0]), "the kept session must survive the trim");
+        assert_eq!(t.len(), 2);
+        // already under the limit: nothing to do
+        assert!(t.trim_to(8, 0).is_empty());
+        assert_eq!(t.len(), 2);
     }
 }

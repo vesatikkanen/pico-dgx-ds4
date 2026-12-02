@@ -234,6 +234,27 @@ load equal to v2.0's.
 
 Tables and method: [docs/speed-bench.md](ds41f-4xgx10-switchless/docs/speed-bench.md), "16 streams with `DSGB10_END_EARLY=1`".
 
+## v2.9 A long-running service slows down: the frontend kept more sessions than the engine (2026-12-02; frontend)
+
+After a few days of heavy use, prompt processing gets slow and a restart makes it snappy again. The cause is a
+sizing mismatch, not a leak.
+
+The engine's session store is sized in GiB (`--session-gib`, default 12) and keeps at most `budget / 64 MiB`
+sessions — about 180 at the default. The frontend's table was a fixed 256 sessions and 16M tokens. So the frontend
+kept planning prefix reuse against sessions the engine had already evicted: the engine started cold, the prompt was
+read again, and every revisit paid a full prefill. The soak in [docs/engine.md](ds41f-4xgx10-switchless/docs/engine.md)
+measured it — 41 of 90 revisits found their session evicted and started cold, and a cold prefill of a 150k session
+takes 16–20 s.
+
+`SessionTable::trim_to` drops the least recently used idle sessions until at most the engine's `max_sessions` remain,
+and names them so the engine can release them. `start()` calls it with the `max_sessions` the engine reports in its
+`HELLO`, so the reuse the table plans is one the engine can honour. It logs
+`sessions: trimmed N to the engine's M` when it does. The image path does not use the table (its sessions are
+per-request), so only the text path needed it.
+
+This is a mitigation, not a cure: the engine still evicts when its store fills, and a session that is genuinely gone
+still starts cold. What it removes is the frontend believing in state that is not there.
+
 ## v2.6 Credits
 
 Thinking options, 100-image requests and video input are pull requests #4, #5 and #6 by MiaAI-Lab, merged with

@@ -1113,7 +1113,25 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
                 pred.extend(app.tok.encode_parallel(part, app.cfg.tokenize_threads));
             }
             pred.truncate(app.cfg.prediction_max);
-            let (plan, released) = app.sessions.lock().unwrap().plan(&text, &app.tok, app.cfg.tokenize_threads);
+            // The engine keeps fewer sessions than this table does (its store is sized in GiB, this
+            // table in sessions), so a session it evicted is one this table still believes in: the
+            // next turn plans a prefix reuse against state that is gone, the engine starts cold, and
+            // the prompt is read again. Trim to what the engine can hold, so the reuse this table
+            // plans is one the engine can honour.
+            let engine_max = info.max_sessions as usize;
+            let mut t = app.sessions.lock().unwrap();
+            let (plan, released) = t.plan(&text, &app.tok, app.cfg.tokenize_threads);
+            let mut released = released;
+            let trimmed = t.trim_to(engine_max, plan.session_id);
+            if !trimmed.is_empty() {
+                eprintln!(
+                    "sessions: trimmed {} to the engine's {engine_max} ({} held); the oldest were released",
+                    trimmed.len(),
+                    t.len()
+                );
+            }
+            released.extend(trimmed);
+            drop(t);
             app.release_sessions(released);
             (PlannedText { app, plan, submitted: false }, pred)
         })
