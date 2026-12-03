@@ -1167,13 +1167,7 @@ serve_settings() {
     # used to arrive a median 9.3 s after the last token, and only 8.3 of the 16 streams produced tokens
     # (docs/speed-bench.md). 326 tok/s against 245 with it off.
     eargs+=" --setenv DSGB10_END_EARLY=1"
-    # one decode step of a resident text stream between chunks of another's prefill (PR #25). Without it a
-    # prefill runs whole inside the loop, so every stream already decoding is silent until the new request
-    # has its first token: with several agents starting together, each one's prefill stalls the others.
-    # Measured with three peers streaming: longest peer silence 22.2 s -> 3.7 s on a 160K prompt, 44.4 s ->
-    # 3.8 s on a 320K one, for 1.5-2.9 s more to the incoming request's first token. Throughput is flat
-    # (186.2 -> 185.2 tok/s at 4 streams, 245.4 -> 241.9 at 8, 283.9 -> 284.2 at 12).
-    eargs+=" --setenv DSGB10_ORDINARY_PREFILL_DECODE=1"
+    # Leave prefill/decode interleaving (PR #25) off: suspected of hangs during prompt processing.
   fi
   local fargs="--tokenizer $TOKENIZER --model-name $MODEL_NAME --encoding $ENCODING"
   [ "$STREAM_TOOL_ARGS" = 1 ] && fargs+=" --stream-tool-args"
